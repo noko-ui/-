@@ -11,6 +11,19 @@ export function isConfigured() {
 
 const isVideo = (url) => /\.(mp4|mov|m4v)(\?|$)/i.test(url);
 
+// アップロードしたメディア(/media/...)はサーバの公開URLに解決する。
+// Instagram側がURLへ取りに来るため、インターネットから到達できる必要がある。
+function toPublicUrl(url) {
+  if (/^https?:\/\//i.test(url)) return url;
+  const base = process.env.PUBLIC_BASE_URL;
+  if (!base) {
+    throw new Error(
+      "アップロードしたメディアを投稿するには、サーバの公開URLを .env の PUBLIC_BASE_URL に設定してください(Instagramがメディアを取得しに来るため)"
+    );
+  }
+  return new URL(url, base).toString();
+}
+
 async function graphRequest(method, pathname, params) {
   const token = { access_token: process.env.IG_ACCESS_TOKEN };
   const url = new URL(`${GRAPH}/${pathname}`);
@@ -44,9 +57,9 @@ export async function publishToInstagram({ caption, mediaUrls }) {
   if (!isConfigured()) {
     throw new Error("Instagram未接続です。.env に IG_USER_ID / IG_ACCESS_TOKEN を設定してください");
   }
-  const urls = (mediaUrls || []).filter(Boolean);
+  const urls = (mediaUrls || []).filter(Boolean).map(toPublicUrl);
   if (urls.length === 0) {
-    throw new Error("Instagram投稿には画像/動画の公開URLが必要です(投稿フォームのメディアURL欄に入力)");
+    throw new Error("Instagram投稿には画像/動画が必要です(投稿フォームでアップロードまたはURLを入力)");
   }
   const igUser = process.env.IG_USER_ID;
 

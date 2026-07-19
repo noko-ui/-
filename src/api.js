@@ -33,6 +33,25 @@ export function publishNow(id) {
   return post(`/api/posts/${id}/publish`);
 }
 
+// ── メディア / カルーセル ──
+
+// ファイル(またはBlob)をアップロード → { url }
+export async function uploadMedia(fileOrBlob, filename) {
+  const fd = new FormData();
+  fd.append("file", fileOrBlob, filename);
+  const res = await fetch("/api/media", { method: "POST", body: fd });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+// 本文からカルーセルのスライド構成を生成 → { slides: [{kind, heading, body}] }
+export function generateCarousel({ title, content, audience, pillar, postType }) {
+  return post("/api/generate-carousel", { title, content, audience, pillar, postType });
+}
+
 // 本文のみ生成(タイトルあり) → 文字列を返す
 export async function generatePost({ title, pillar, audience, postType }) {
   const data = await post("/api/generate-post", { title, pillar, audience, postType });

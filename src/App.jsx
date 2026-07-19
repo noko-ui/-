@@ -17,7 +17,10 @@ import {
   fetchPosts,
   savePostsToServer,
   publishNow,
+  uploadMedia,
+  generateCarousel,
 } from "./api.js";
+import { renderSlide } from "./carousel.js";
 
 // ══════════════════════════════════════════════
 // メインコンポーネント
@@ -49,6 +52,10 @@ export default function App() {
   const [aiStep, setAiStep] = useState("");
   const [sunoLoading, setSunoLoading] = useState(false);
   const [publishLoading, setPublishLoading] = useState(false);
+  const [carouselSlides, setCarouselSlides] = useState([]);
+  const [carouselPreviews, setCarouselPreviews] = useState([]);
+  const [carouselLoading, setCarouselLoading] = useState(false);
+  const [mediaUploading, setMediaUploading] = useState(false);
   const [copiedKey, setCopiedKey] = useState(null);
   const [toast, setToast] = useState(null);
   const [matrixAudience, setMatrixAudience] = useState("adult");
@@ -126,8 +133,9 @@ export default function App() {
     return { byAudience, byType };
   }, [posts]);
 
-  const openNew  = () => { setForm(emptyForm()); setIsEditing(false); setView("form"); };
-  const openEdit = (p) => { setForm({ ...p }); setIsEditing(true); setView("form"); };
+  const clearCarousel = () => { setCarouselSlides([]); setCarouselPreviews([]); };
+  const openNew  = () => { setForm(emptyForm()); setIsEditing(false); clearCarousel(); setView("form"); };
+  const openEdit = (p) => { setForm({ ...p }); setIsEditing(true); clearCarousel(); setView("form"); };
   const openDetail = (p) => { setSelected(p); setView("detail"); };
 
   const save = () => {
@@ -213,6 +221,57 @@ export default function App() {
       showToast(okCount > 0 ? `投稿しました 🚀 (${okCount}件成功)` : "投稿に失敗しました。下の結果を確認してください");
     } catch (e) { showToast(e.message || "投稿に失敗しました"); }
     setPublishLoading(false);
+  };
+
+  // ファイルアップロード(画像/動画) → メディアURL欄へ追記
+  const handleFileUpload = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (files.length === 0) return;
+    setMediaUploading(true);
+    try {
+      const urls = [];
+      for (const f of files) {
+        const { url } = await uploadMedia(f, f.name);
+        urls.push(url);
+      }
+      setForm(fm => ({ ...fm, mediaUrls: [...(fm.mediaUrls || []).filter(Boolean), ...urls] }));
+      showToast(`${urls.length}件アップロードしました 📁`);
+    } catch (err) { showToast(err.message || "アップロードに失敗しました"); }
+    setMediaUploading(false);
+  };
+
+  // 本文からカルーセルのスライド構成を生成し、Canvasでプレビュー画像化
+  const handleCarousel = async () => {
+    if (!form.content.trim()) { showToast("先に本文を入力(または生成)してください"); return; }
+    setCarouselLoading(true);
+    try {
+      const { slides } = await generateCarousel(form);
+      if (!slides?.length) { showToast("生成結果が空でした"); setCarouselLoading(false); return; }
+      setCarouselSlides(slides);
+      setCarouselPreviews(slides.map((s, i) => renderSlide(s, i, slides.length).toDataURL("image/png")));
+      showToast(`スライド${slides.length}枚の構成を生成しました 🖼`);
+    } catch (err) { showToast(err.message || "生成に失敗しました"); }
+    setCarouselLoading(false);
+  };
+
+  // プレビュー中のスライドを画像としてアップロードし、メディアURL欄へ追記
+  const handleAddCarousel = async () => {
+    if (carouselSlides.length === 0) return;
+    setMediaUploading(true);
+    try {
+      const urls = [];
+      for (let i = 0; i < carouselSlides.length; i++) {
+        const canvas = renderSlide(carouselSlides[i], i, carouselSlides.length);
+        const blob = await new Promise(r => canvas.toBlob(r, "image/png"));
+        const { url } = await uploadMedia(blob, `slide-${i + 1}.png`);
+        urls.push(url);
+      }
+      setForm(fm => ({ ...fm, mediaUrls: [...(fm.mediaUrls || []).filter(Boolean), ...urls] }));
+      clearCarousel();
+      showToast(`スライド${urls.length}枚をメディアに追加しました ✅`);
+    } catch (err) { showToast(err.message || "アップロードに失敗しました"); }
+    setMediaUploading(false);
   };
 
   // クリップボードコピー
@@ -618,6 +677,15 @@ export default function App() {
                   <div style={{ fontSize:11, color:"#5b4f80", marginBottom:10 }}>
                     ステータス「予定」+ 投稿予定日時で自動投稿されます。メディア: {(selected.mediaUrls||[]).filter(Boolean).length}件
                   </div>
+                  {(selected.mediaUrls||[]).filter(Boolean).length > 0 && (
+                    <div style={{ display:"flex", gap:6, overflowX:"auto", paddingBottom:4, marginBottom:10 }}>
+                      {(selected.mediaUrls||[]).filter(Boolean).map((u, i) => (
+                        /\.(mp4|mov|m4v)(\?|$)/i.test(u)
+                          ? <div key={i} style={{ width:64, height:80, borderRadius:8, background:"rgba(0,0,0,0.3)", border:"1px solid rgba(192,168,255,0.2)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:20, flexShrink:0 }}>🎞</div>
+                          : <img key={i} src={u} alt={`media ${i+1}`} style={{ width:64, height:80, objectFit:"cover", borderRadius:8, border:"1px solid rgba(192,168,255,0.2)", flexShrink:0 }} onError={e => { e.currentTarget.style.opacity = 0.25; }} />
+                      ))}
+                    </div>
+                  )}
                   <div style={{ display:"flex", flexDirection:"column", gap:6, marginBottom:10 }}>
                     {(selected.platforms||[]).map(pid => {
                       const p = pfOf(pid);
@@ -750,14 +818,41 @@ export default function App() {
               <FormLabel>本文</FormLabel>
               <textarea value={form.content} onChange={e=>setForm(f=>({...f,content:e.target.value}))} placeholder="AIが生成、または手動で入力…" rows={7} style={{ ...inputSt, resize:"vertical", lineHeight:1.8 }} />
 
-              <FormLabel>メディアURL(1行に1つ・Instagram自動投稿に必須)</FormLabel>
+              <FormLabel>メディア(Instagram自動投稿に必須。URL入力 or アップロード or カルーセル生成)</FormLabel>
               <textarea
                 value={(form.mediaUrls||[]).join("\n")}
                 onChange={e=>setForm(f=>({...f, mediaUrls: e.target.value.split("\n").map(s=>s.trim())}))}
-                placeholder={"https://example.com/slide1.jpg\nhttps://example.com/slide2.jpg\n(複数行=カルーセル、.mp4はリール動画)"}
+                placeholder={"https://example.com/slide1.jpg\n/media/xxxx.png (アップロードで自動追記)\n(複数行=カルーセル、.mp4はリール動画)"}
                 rows={3}
-                style={{ ...inputSt, resize:"vertical", lineHeight:1.7 }}
+                style={{ ...inputSt, resize:"vertical", lineHeight:1.7, marginBottom:8 }}
               />
+              <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginBottom:16 }}>
+                <label style={{ background:"rgba(96,165,250,0.12)", border:"1px solid rgba(96,165,250,0.35)", borderRadius:9, color:"#60a5fa", padding:"9px 14px", fontWeight:700, fontSize:12, cursor: mediaUploading ? "not-allowed" : "pointer" }}>
+                  {mediaUploading ? "⏳ アップロード中…" : "📁 ファイルをアップロード"}
+                  <input type="file" multiple accept="image/*,video/*" disabled={mediaUploading} onChange={handleFileUpload} style={{ display:"none" }} />
+                </label>
+                <button onClick={handleCarousel} disabled={carouselLoading || mediaUploading} style={{ background:"rgba(192,132,252,0.12)", border:"1px solid rgba(192,132,252,0.35)", borderRadius:9, color:"#c084fc", padding:"9px 14px", fontWeight:700, fontSize:12, cursor: carouselLoading ? "not-allowed" : "pointer" }}>
+                  {carouselLoading ? "✨ 構成を生成中…" : "🖼 本文からカルーセル画像を生成"}
+                </button>
+              </div>
+
+              {/* カルーセルプレビュー */}
+              {carouselSlides.length > 0 && (
+                <div style={{ background:"rgba(192,132,252,0.06)", border:"1px solid rgba(192,132,252,0.25)", borderRadius:14, padding:"14px", marginBottom:16 }}>
+                  <div style={{ fontSize:12, fontWeight:800, color:"#c084fc", marginBottom:8 }}>🖼 カルーセルプレビュー ({carouselSlides.length}枚)</div>
+                  <div style={{ display:"flex", gap:8, overflowX:"auto", paddingBottom:6, marginBottom:10 }}>
+                    {carouselPreviews.map((src, i) => (
+                      <img key={i} src={src} alt={`slide ${i+1}`} style={{ width:132, borderRadius:10, border:"1px solid rgba(192,168,255,0.2)", flexShrink:0 }} />
+                    ))}
+                  </div>
+                  <div style={{ display:"flex", gap:8 }}>
+                    <button onClick={handleAddCarousel} disabled={mediaUploading} style={{ flex:1, background:"linear-gradient(135deg,#7c3aed,#c084fc)", border:"none", borderRadius:9, color:"#fff", padding:"10px", fontWeight:800, fontSize:12, cursor: mediaUploading ? "not-allowed" : "pointer" }}>
+                      {mediaUploading ? "⏳ アップロード中…" : `⬆️ この${carouselSlides.length}枚をメディアに追加`}
+                    </button>
+                    <button onClick={clearCarousel} style={{ background:"rgba(255,255,255,0.05)", border:"1px solid rgba(255,255,255,0.12)", borderRadius:9, color:"#5b4f80", padding:"10px 14px", fontWeight:700, fontSize:12, cursor:"pointer" }}>破棄</button>
+                  </div>
+                </div>
+              )}
 
               <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12, marginBottom:14 }}>
                 <div>

@@ -1,7 +1,9 @@
 import "dotenv/config";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
+import multer from "multer";
 import Anthropic from "@anthropic-ai/sdk";
 import { AUDIENCE_TIERS, POST_TYPES, CONTENT_PILLARS, INITIAL_POSTS } from "../shared/constants.js";
 import { loadPosts, savePosts } from "./store.js";
@@ -18,6 +20,37 @@ app.use(express.json());
 const findAudience = (id) => AUDIENCE_TIERS.find((a) => a.id === id);
 const findPillar = (id) => CONTENT_PILLARS.find((p) => p.id === id);
 const findPostType = (id) => POST_TYPES.find((p) => p.id === id);
+
+// ══════════════════════════════════════════════
+// メディアアップロード
+// ══════════════════════════════════════════════
+
+const MEDIA_DIR = path.join(__dirname, "..", "data", "media");
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdirSync(MEDIA_DIR, { recursive: true });
+      cb(null, MEDIA_DIR);
+    },
+    filename: (_req, file, cb) => {
+      // 元のファイル名は使わず、拡張子だけ引き継いで安全な名前を振る
+      const ext = (path.extname(file.originalname) || "").toLowerCase().slice(0, 10);
+      cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext || ".bin"}`);
+    },
+  }),
+  limits: { fileSize: 200 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    cb(null, /^(image|video)\//.test(file.mimetype));
+  },
+});
+
+app.post("/api/media", upload.single("file"), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "ファイルがありません(画像/動画のみアップロード可)" });
+  res.json({ url: `/media/${req.file.filename}` });
+});
+
+app.use("/media", express.static(MEDIA_DIR));
 
 // ══════════════════════════════════════════════
 // 投稿データ (サーバ側ストレージ + 予約投稿)
@@ -205,6 +238,70 @@ ${post.content}
 【投稿種別】${pt?.label}（${pt?.desc}）
 【コンテンツ軸】${pl?.label}
 【文体ガイド】${au?.ageNote}`,
+      }],
+    });
+    res.json(JSON.parse(firstText(response)));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ── カルーセル(画像スライド)の構成を生成 ──
+app.post("/api/generate-carousel", async (req, res, next) => {
+  try {
+    const { title, content, audience, pillar, postType } = req.body;
+    if (!content) return res.status(400).json({ error: "content は必須です" });
+    const au = findAudience(audience);
+    const pl = findPillar(pillar);
+    const pt = findPostType(postType);
+
+    const response = await client.messages.create({
+      model: MODEL,
+      max_tokens: 4096,
+      thinking: { type: "adaptive" },
+      output_config: {
+        format: {
+          type: "json_schema",
+          schema: {
+            type: "object",
+            properties: {
+              slides: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    kind: { type: "string", enum: ["cover", "body", "cta"], description: "cover=1枚目のフック、body=中間スライド、cta=最終スライド" },
+                    heading: { type: "string", description: "見出し。15字以内のパンチライン" },
+                    body: { type: "string", description: "スライド本文。60字以内、読みやすい位置に改行(\\n)を入れる。coverは補足の一言(20字以内)" },
+                  },
+                  required: ["kind", "heading", "body"],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ["slides"],
+            additionalProperties: false,
+          },
+        },
+      },
+      messages: [{
+        role: "user",
+        content: `あなたは占い・スピリチュアル×心理カウンセリングのSNSクリエイターです。
+以下のSNS投稿を、Instagramカルーセル(画像スライド)用に再構成してください。
+
+【投稿タイトル】${title || "(なし)"}
+【投稿本文】
+${content}
+【ターゲット】${au?.label}（${au?.desc}）
+【コンテンツ軸】${pl?.label}
+【投稿種別】${pt?.label}
+【文体ガイド】${au?.ageNote}
+
+構成ルール:
+- 5枚構成: 1枚目(kind=cover)=スクロールを止める悩みの提示フック、2〜4枚目(kind=body)=共感→気づき→まとめ、5枚目(kind=cta)=行動喚起
+- 「これは私のことだ」と感じさせる言葉を使う
+- CTAはターゲットに合わせる(小中高生には押し付けない・選択肢を示す。誘導が不適切な層なら保存や共有を促す)
+- スライドは画像として表示されるため、1枚あたりの文字量は少なく`,
       }],
     });
     res.json(JSON.parse(firstText(response)));
