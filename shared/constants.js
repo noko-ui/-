@@ -113,3 +113,7 @@ export const INITIAL_POSTS = [
     note: "高校生向け。受験期のブランディング",
   },
 ];
+
+// 自動投稿(予約投稿・今すぐ投稿)に対応済みのプラットフォーム。
+// サーバ側の実装は server/scheduler.js の PUBLISHERS を参照
+export const AUTO_PUBLISH_PLATFORMS = ["instagram"];

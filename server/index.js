@@ -3,7 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import Anthropic from "@anthropic-ai/sdk";
-import { AUDIENCE_TIERS, POST_TYPES, CONTENT_PILLARS } from "../shared/constants.js";
+import { AUDIENCE_TIERS, POST_TYPES, CONTENT_PILLARS, INITIAL_POSTS } from "../shared/constants.js";
+import { loadPosts, savePosts } from "./store.js";
+import { publishPost, startScheduler } from "./scheduler.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3001;
@@ -16,6 +18,41 @@ app.use(express.json());
 const findAudience = (id) => AUDIENCE_TIERS.find((a) => a.id === id);
 const findPillar = (id) => CONTENT_PILLARS.find((p) => p.id === id);
 const findPostType = (id) => POST_TYPES.find((p) => p.id === id);
+
+// ══════════════════════════════════════════════
+// 投稿データ (サーバ側ストレージ + 予約投稿)
+// ══════════════════════════════════════════════
+
+app.get("/api/posts", (_req, res) => {
+  const posts = loadPosts();
+  if (posts) return res.json({ posts, fromFile: true });
+  // 未初期化: 初期データを返す(フロント側で旧localStorageデータの引き継ぎ判断をする)
+  res.json({ posts: INITIAL_POSTS, fromFile: false });
+});
+
+app.put("/api/posts", (req, res) => {
+  const { posts } = req.body;
+  if (!Array.isArray(posts)) return res.status(400).json({ error: "posts は配列で送ってください" });
+  savePosts(posts);
+  res.json({ ok: true });
+});
+
+// 今すぐ投稿(手動実行)。失敗済みプラットフォームは再試行できるようリトライ回数をリセット
+app.post("/api/posts/:id/publish", async (req, res, next) => {
+  try {
+    const posts = loadPosts() || [];
+    const post = posts.find((p) => String(p.id) === req.params.id);
+    if (!post) return res.status(404).json({ error: "投稿が見つかりません(保存してから実行してください)" });
+    for (const r of Object.values(post.publishResults || {})) {
+      if (r.status === "error") r.attempts = 0;
+    }
+    await publishPost(post);
+    savePosts(posts);
+    res.json({ post });
+  } catch (err) {
+    next(err);
+  }
+});
 
 const GENERATION_RULES = `生成ルール:
 - 自己否定・抑圧・「助けて」が言えない人が「これは私のことだ」と感じられる言葉を使う
@@ -201,6 +238,8 @@ if (process.env.NODE_ENV === "production") {
   app.use(express.static(dist));
   app.get(/^(?!\/api\/).*/, (_req, res) => res.sendFile(path.join(dist, "index.html")));
 }
+
+startScheduler();
 
 app.listen(PORT, () => {
   console.log(`Creator SNS Studio server listening on http://localhost:${PORT}`);

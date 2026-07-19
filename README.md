@@ -5,8 +5,10 @@ claude.aiのアーティファクトとして作成したプロトタイプ(snsp
 
 ## 機能
 
-- **投稿管理** — 下書き/予定/投稿済みのステータス管理、ターゲット層・投稿種別・コンテンツ軸によるフィルタリング。データはブラウザのlocalStorageに自動保存
+- **投稿管理** — 下書き/予定/投稿済みのステータス管理、ターゲット層・投稿種別・コンテンツ軸によるフィルタリング。データはサーバ(`data/posts.json`)に自動保存(旧localStorageデータは初回起動時に自動引き継ぎ)
 - **AI生成** — ターゲット層×投稿種別×コンテンツ軸の設定から、タイトル・本文・制作メモをClaudeで一括生成(本文のみの再生成も可)
+- **予約投稿キュー** — ステータス「予定」+ 投稿予定日時を設定すると、サーバのスケジューラ(毎分チェック)が時刻到来時に自動投稿。失敗時は最大3回リトライし、結果を投稿詳細に表示
+- **Instagram自動投稿** — Graph APIで単一画像・カルーセル(画像スライド、最大10枚)・リール動画(.mp4/.mov)に対応。詳細画面の「今すぐ投稿」で即時投稿も可能。X / TikTok はパブリッシャー登録制の基盤のみ用意(今後追加)
 - **Suno × TikTok素材生成** — 投稿からSuno用の曲タイトル/英語スタイルプロンプト/歌詞、スライダー推奨値(スタイルの影響・奇抜さ)、TikTokキャプション/ハッシュタグ/動画構成案を生成し、ワンクリックでコピー
 - **分類マトリクス / 戦略マップ** — ターゲット×投稿種別の推奨マトリクス、認知→信頼→誘導のファネル整理
 
@@ -33,13 +35,25 @@ npm run build
 npm start   # http://localhost:3001 でフロントエンドとAPIを配信
 ```
 
+## Instagram連携のセットアップ
+
+1. Instagramアカウントを**ビジネス/クリエイターアカウント**に切り替え、**Facebookページ**と連携する
+2. [developers.facebook.com](https://developers.facebook.com) でアプリを作成し、`instagram_content_publish` 等の権限つき長期アクセストークンを取得(自分用アプリならMetaの審査は不要)
+3. `.env` に `IG_USER_ID`(InstagramビジネスアカウントID)と `IG_ACCESS_TOKEN` を設定
+4. 投稿フォームの「メディアURL」に**公開URL**の画像/動画を入力(Instagram側がURLから取得するため、ローカルファイルは不可。1行=1メディア、複数行でカルーセル、`.mp4`/`.mov`はリール動画)
+
+投稿予定日時が過ぎた「予定」ステータスの投稿は毎分のスケジューラが自動投稿します(旧データの日付のみ指定は朝9時扱い)。トークンは約60日で失効するため、失効時は再取得してください(投稿詳細のエラー表示で気づけます)。
+
 ## 構成
 
 ```
 index.html / src/        React フロントエンド (Vite)
-  App.jsx                メインUI (プロトタイプ移植)
+  App.jsx                メインUI (プロトタイプ移植 + 自動投稿パネル)
   api.js                 バックエンド呼び出しクライアント
-server/index.js          Express APIサーバ (Anthropic SDK)
+server/index.js          Express APIサーバ (Anthropic SDK, 投稿CRUD)
+server/scheduler.js      予約投稿スケジューラ (毎分チェック・リトライ制御)
+server/publishers/       プラットフォーム別の投稿実装 (instagram.js)
+server/store.js          投稿データの永続化 (data/posts.json)
 shared/constants.js      フロント/サーバ共有の定数 (ターゲット層・投稿種別など)
 ```
 
@@ -52,6 +66,12 @@ shared/constants.js      フロント/サーバ共有の定数 (ターゲット�
 
 ## 今後の拡張候補
 
-- 予約投稿キュー + Instagram Graph API / X API / TikTok Content Posting API 連携(各SNSへの自動投稿)
+- X API / TikTok Content Posting API 連携(`server/publishers/` にパブリッシャーを追加するだけで組み込める構造)
+- メディアのアップロード機能(現状は公開URLの入力が必要)
 - カルーセル画像のテンプレート自動生成
-- localStorage → DB化(マルチデバイス/将来のSaaS化)
+- JSONファイル → DB化(マルチデバイス/将来のSaaS化)
+
+## 制約・注意
+
+- シングルユーザー前提。複数ブラウザで同時編集すると後勝ちで上書きされます
+- Instagram APIの投稿上限は1アカウントあたり24時間で約50件(個人利用では問題なし)

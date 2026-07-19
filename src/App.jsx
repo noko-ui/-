@@ -8,26 +8,36 @@ import {
   RECOMMENDATION_MATRIX,
   REC_COLOR,
   INITIAL_POSTS,
+  AUTO_PUBLISH_PLATFORMS,
 } from "../shared/constants.js";
-import { generatePost, generateFullPost, generateSunoTikTok } from "./api.js";
+import {
+  generatePost,
+  generateFullPost,
+  generateSunoTikTok,
+  fetchPosts,
+  savePostsToServer,
+  publishNow,
+} from "./api.js";
 
 // ══════════════════════════════════════════════
 // メインコンポーネント
 // ══════════════════════════════════════════════
 const STORAGE_KEY = "sns-studio-posts";
 
-function loadPosts() {
+// 旧バージョン(localStorage保存)のデータ。サーバ未初期化時の引き継ぎに使う
+function loadLocalPosts() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
     if (Array.isArray(saved) && saved.length > 0) return saved;
   } catch {
-    // 壊れたデータは初期データで上書き
+    // 壊れたデータは無視
   }
-  return INITIAL_POSTS;
+  return null;
 }
 
 export default function App() {
-  const [posts, setPosts] = useState(loadPosts);
+  const [posts, setPosts] = useState([]);
+  const [ready, setReady] = useState(false);
   const [view, setView] = useState("list");
   const [activeTab, setActiveTab] = useState("posts");
   const [selected, setSelected] = useState(null);
@@ -38,24 +48,67 @@ export default function App() {
   const [aiFullLoading, setAiFullLoading] = useState(false);
   const [aiStep, setAiStep] = useState("");
   const [sunoLoading, setSunoLoading] = useState(false);
+  const [publishLoading, setPublishLoading] = useState(false);
   const [copiedKey, setCopiedKey] = useState(null);
   const [toast, setToast] = useState(null);
   const [matrixAudience, setMatrixAudience] = useState("adult");
 
   function emptyForm() {
-    return { title: "", content: "", platforms: [], pillar: "divination", audience: "adult", postType: "awareness", status: "下書き", scheduledAt: "", note: "" };
+    return { title: "", content: "", platforms: [], mediaUrls: [], pillar: "divination", audience: "adult", postType: "awareness", status: "下書き", scheduledAt: "", note: "" };
   }
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(null), 2800); };
 
-  // ── posts変更時：ローカルストレージへ自動保存 ──
+  // ── 起動時: サーバから投稿をロード(未初期化なら旧localStorageデータを引き継ぐ) ──
   useEffect(() => {
+    (async () => {
+      try {
+        const { posts: serverPosts, fromFile } = await fetchPosts();
+        if (fromFile) {
+          setPosts(serverPosts);
+        } else {
+          const migrated = loadLocalPosts() ?? serverPosts;
+          setPosts(migrated);
+          await savePostsToServer(migrated);
+        }
+      } catch (e) {
+        console.error("Server load error:", e);
+        setPosts(loadLocalPosts() ?? INITIAL_POSTS);
+        showToast("サーバに接続できません(ローカル表示中)");
+      }
+      setReady(true);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── posts変更時: サーバへ自動保存(localStorageはバックアップ) ──
+  useEffect(() => {
+    if (!ready) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(posts));
-    } catch (e) {
-      console.error("Storage save error:", e);
+    } catch {
+      // localStorageが使えない環境でもサーバ保存があるので無視
     }
-  }, [posts]);
+    savePostsToServer(posts).catch((e) => console.error("Server save error:", e));
+  }, [posts, ready]);
+
+  // ── 一覧表示中は60秒ごとに予約投稿の実行結果を取り込む ──
+  useEffect(() => {
+    if (!ready || activeTab !== "posts" || view !== "list") return;
+    const id = setInterval(async () => {
+      try {
+        const { posts: serverPosts, fromFile } = await fetchPosts();
+        if (fromFile) {
+          setPosts((prev) =>
+            JSON.stringify(prev) === JSON.stringify(serverPosts) ? prev : serverPosts
+          );
+        }
+      } catch {
+        // オフライン時は無視
+      }
+    }, 60_000);
+    return () => clearInterval(id);
+  }, [ready, activeTab, view]);
 
   const filtered = useMemo(() => posts.filter(p =>
     (filters.status   === "すべて" || p.status   === filters.status) &&
@@ -145,6 +198,23 @@ export default function App() {
     setSunoLoading(false);
   };
 
+  // 今すぐ投稿(選択中プラットフォームへ即時投稿)
+  const handlePublish = async () => {
+    if (!selected) return;
+    const targets = (selected.platforms || []).filter(p => AUTO_PUBLISH_PLATFORMS.includes(p));
+    if (targets.length === 0) { showToast("自動投稿に対応したプラットフォームが選択されていません"); return; }
+    if (!window.confirm(`${targets.map(p => pfOf(p)?.label).join("・")} へ今すぐ投稿しますか？`)) return;
+    setPublishLoading(true);
+    try {
+      const { post: updated } = await publishNow(selected.id);
+      setSelected(updated);
+      setPosts(ps => ps.map(p => p.id === updated.id ? updated : p));
+      const okCount = Object.values(updated.publishResults || {}).filter(r => r.status === "success").length;
+      showToast(okCount > 0 ? `投稿しました 🚀 (${okCount}件成功)` : "投稿に失敗しました。下の結果を確認してください");
+    } catch (e) { showToast(e.message || "投稿に失敗しました"); }
+    setPublishLoading(false);
+  };
+
   // クリップボードコピー
   const copyText = async (key, text) => {
     try {
@@ -172,6 +242,16 @@ export default function App() {
   // ══════════════════════════════════════════════
   // レンダー
   // ══════════════════════════════════════════════
+
+  // サーバからのロード中
+  if (!ready) {
+    return (
+      <div style={{ minHeight:"100vh", background:"radial-gradient(ellipse at 20% 0%,#1a0533 0%,#0d0d1a 55%,#0a1628 100%)", display:"flex", alignItems:"center", justifyContent:"center", flexDirection:"column", gap:16, fontFamily:"'Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif" }}>
+        <span style={{ fontSize:40 }}>🔮</span>
+        <div style={{ fontSize:14, color:"#c4b5fd", fontWeight:700 }}>データを読み込んでいます…</div>
+      </div>
+    );
+  }
 
   return (
     <div style={{ minHeight: "100vh", background: "radial-gradient(ellipse at 20% 0%,#1a0533 0%,#0d0d1a 55%,#0a1628 100%)", fontFamily: "'Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif", color: "#ede9fe" }}>
@@ -450,7 +530,7 @@ export default function App() {
                     {post.platforms.map(pid => { const p=pfOf(pid); return p ? <Tag key={pid} color={p.color}>{p.emoji}</Tag> : null; })}
                     {post.suno && <Tag color="#69C9D0">🎵 素材あり</Tag>}
                     <span style={{ fontSize:10, color:"#3a2f60", marginLeft:"auto", display:"flex", flexDirection:"column", alignItems:"flex-end", gap:1 }}>
-                      {post.scheduledAt && <span>📅 {post.scheduledAt}</span>}
+                      {post.scheduledAt && <span>📅 {post.scheduledAt.replace("T", " ")}</span>}
                       {post.createdAt && <span>🕐 {new Date(post.createdAt).toLocaleDateString("ja-JP", { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit" })}</span>}
                     </span>
                   </div>
@@ -479,7 +559,7 @@ export default function App() {
                   {selected.platforms.map(pid => { const p=pfOf(pid); return p ? <Tag key={pid} color={p.color}>{p.emoji} {p.label}</Tag> : null; })}
                 </div>
                 <div style={{ display:"flex", gap:16, flexWrap:"wrap", fontSize:12, color:"#5b4f80", marginBottom:12 }}>
-                  {selected.scheduledAt && <span>📅 投稿予定：{selected.scheduledAt}</span>}
+                  {selected.scheduledAt && <span>📅 投稿予定：{selected.scheduledAt.replace("T", " ")}</span>}
                   {selected.createdAt   && <span>🕐 作成：{new Date(selected.createdAt).toLocaleString("ja-JP", { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit" })}</span>}
                   {selected.updatedAt   && <span>✏️ 更新：{new Date(selected.updatedAt).toLocaleString("ja-JP", { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit" })}</span>}
                 </div>
@@ -530,6 +610,41 @@ export default function App() {
                       {suno.generatedAt && <div style={{ fontSize:10, color:"#3a2f60", textAlign:"right" }}>生成: {new Date(suno.generatedAt).toLocaleString("ja-JP", { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit" })}</div>}
                     </div>
                   )}
+                </div>
+
+                {/* ── 自動投稿パネル ── */}
+                <div style={{ background:"rgba(225,48,108,0.05)", border:"1px solid rgba(225,48,108,0.25)", borderRadius:14, padding:"16px", marginBottom:18 }}>
+                  <div style={{ fontSize:13, fontWeight:800, color:"#f472b6", marginBottom:2 }}>🚀 自動投稿</div>
+                  <div style={{ fontSize:11, color:"#5b4f80", marginBottom:10 }}>
+                    ステータス「予定」+ 投稿予定日時で自動投稿されます。メディア: {(selected.mediaUrls||[]).filter(Boolean).length}件
+                  </div>
+                  <div style={{ display:"flex", flexDirection:"column", gap:6, marginBottom:10 }}>
+                    {(selected.platforms||[]).map(pid => {
+                      const p = pfOf(pid);
+                      const r = selected.publishResults?.[pid];
+                      const supported = AUTO_PUBLISH_PLATFORMS.includes(pid);
+                      return (
+                        <div key={pid} style={{ display:"flex", alignItems:"center", gap:8, fontSize:12 }}>
+                          <span style={{ color:p?.color, fontWeight:700, minWidth:96 }}>{p?.emoji} {p?.label}</span>
+                          {!supported ? (
+                            <span style={{ color:"#4a3f70" }}>手動投稿(自動投稿は今後対応)</span>
+                          ) : r?.status === "success" ? (
+                            <span style={{ color:"#4ade80" }}>✅ 投稿済み {r.at && `(${new Date(r.at).toLocaleString("ja-JP", { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit" })})`}</span>
+                          ) : r?.status === "error" ? (
+                            <span style={{ color:"#f87171" }}>⚠️ {r.error}</span>
+                          ) : (
+                            <span style={{ color:"#5b4f80" }}>未投稿</span>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {(selected.platforms||[]).length === 0 && (
+                      <div style={{ fontSize:12, color:"#4a3f70" }}>配信プラットフォームが未選択です</div>
+                    )}
+                  </div>
+                  <button onClick={handlePublish} disabled={publishLoading} style={{ width:"100%", background: publishLoading ? "rgba(225,48,108,0.15)" : "linear-gradient(135deg,#be185d,#E1306C)", border:"none", borderRadius:10, color:"#fff", padding:"11px", fontWeight:800, fontSize:13, cursor: publishLoading ? "not-allowed" : "pointer" }}>
+                    {publishLoading ? "🚀 投稿中…" : "🚀 今すぐ投稿"}
+                  </button>
                 </div>
 
                 <div style={{ display:"flex", gap:10 }}>
@@ -635,6 +750,15 @@ export default function App() {
               <FormLabel>本文</FormLabel>
               <textarea value={form.content} onChange={e=>setForm(f=>({...f,content:e.target.value}))} placeholder="AIが生成、または手動で入力…" rows={7} style={{ ...inputSt, resize:"vertical", lineHeight:1.8 }} />
 
+              <FormLabel>メディアURL(1行に1つ・Instagram自動投稿に必須)</FormLabel>
+              <textarea
+                value={(form.mediaUrls||[]).join("\n")}
+                onChange={e=>setForm(f=>({...f, mediaUrls: e.target.value.split("\n").map(s=>s.trim())}))}
+                placeholder={"https://example.com/slide1.jpg\nhttps://example.com/slide2.jpg\n(複数行=カルーセル、.mp4はリール動画)"}
+                rows={3}
+                style={{ ...inputSt, resize:"vertical", lineHeight:1.7 }}
+              />
+
               <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12, marginBottom:14 }}>
                 <div>
                   <FormLabel>ステータス</FormLabel>
@@ -643,8 +767,8 @@ export default function App() {
                   </select>
                 </div>
                 <div>
-                  <FormLabel>投稿予定日</FormLabel>
-                  <input type="date" value={form.scheduledAt} onChange={e=>setForm(f=>({...f,scheduledAt:e.target.value}))} style={inputSt} />
+                  <FormLabel>投稿予定日時(「予定」で自動投稿)</FormLabel>
+                  <input type="datetime-local" value={form.scheduledAt} onChange={e=>setForm(f=>({...f,scheduledAt:e.target.value}))} style={inputSt} />
                 </div>
               </div>
 
@@ -660,7 +784,8 @@ export default function App() {
       </div>
 
       <style>{`
-        input[type=date]::-webkit-calendar-picker-indicator { filter: invert(0.5); }
+        input[type=date]::-webkit-calendar-picker-indicator,
+        input[type=datetime-local]::-webkit-calendar-picker-indicator { filter: invert(0.5); }
         select option { background:#1a0533; }
         textarea::-webkit-scrollbar { width:4px; }
         textarea::-webkit-scrollbar-thumb { background:rgba(167,139,250,0.22); border-radius:4px; }
